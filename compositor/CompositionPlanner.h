@@ -117,11 +117,27 @@ class CompositionPlanner {
       }
     };
 
-    const auto colorspace = get_colorspace(layers.front());
-    return std::any_of(layers.begin() + 1, layers.end(),
-                       [&](const auto& item) {
-                         return get_colorspace(item) != colorspace;
-                       });
+    // A layer without a colorspace (dataspace UNKNOWN: kDefault) is shown in the
+    // display's own colorspace and needs no conversion against any other layer.
+    // SurfaceFlinger gives colorspace-agnostic layers (the status bar) dataspace
+    // UNKNOWN on a display in NATIVE color mode, next to sRGB app layers: counting
+    // that as a mismatch flattens every frame to client composition.
+    using Cs = std::decay_t<decltype(get_colorspace(layers.front()))>;
+    bool have_colorspace = false;
+    Cs colorspace{};
+    for (const auto& item : layers) {
+      const Cs cs = get_colorspace(item);
+      if (cs == Cs::kDefault) {
+        continue;
+      }
+      if (!have_colorspace) {
+        colorspace = cs;
+        have_colorspace = true;
+      } else if (cs != colorspace) {
+        return true;
+      }
+    }
+    return false;
   }
 };
 
