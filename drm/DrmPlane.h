@@ -77,6 +77,7 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
   }
 
   bool IsFormatSupported(uint32_t format) const;
+  bool IsFormatModifierSupported(uint32_t format, uint64_t modifier) const;
   bool HasNonRgbFormat() const;
 
   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
@@ -120,6 +121,8 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
   uint32_t type_{};
 
   std::vector<uint32_t> formats_;
+  /* (format, modifier) pairs from IN_FORMATS; empty without the property */
+  std::vector<std::pair<uint32_t, uint64_t>> format_modifiers_;
 
   DrmProperty crtc_property_;
   DrmProperty fb_property_;

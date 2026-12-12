@@ -16,6 +16,7 @@
 
 #include "DrmPlane.h"
 
+#include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
 #include <xf86drmMode.h>
 
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -131,6 +133,58 @@ bool VerifyColorPipeline(
 
   return true;
 }
+
+/*
+ * Reads the IN_FORMATS blob (struct drm_format_modifier_blob) into
+ * (format, modifier) pairs. Leaves |out| empty if the blob is malformed, so
+ * the caller falls back to the format list alone.
+ */
+void ParseInFormats(const std::vector<uint8_t> &blob,
+                    std::vector<std::pair<uint32_t, uint64_t>> &out) {
+  out.clear();
+  drm_format_modifier_blob hdr{};
+  if (blob.size() < sizeof(hdr)) {
+    return;
+  }
+  memcpy(&hdr, blob.data(), sizeof(hdr));
+  if (hdr.version != FORMAT_BLOB_CURRENT) {
+    return;
+  }
+  /* Bound the counts first, so the sums below cannot wrap on any size_t */
+  if (hdr.count_formats > blob.size() / sizeof(uint32_t) ||
+      hdr.count_modifiers > blob.size() / sizeof(drm_format_modifier)) {
+    return;
+  }
+  const size_t formats_end = size_t(hdr.formats_offset) +
+                             (size_t(hdr.count_formats) * sizeof(uint32_t));
+  const size_t modifiers_end = size_t(hdr.modifiers_offset) +
+                               (size_t(hdr.count_modifiers) *
+                                sizeof(drm_format_modifier));
+  if (formats_end > blob.size() || modifiers_end > blob.size()) {
+    return;
+  }
+  std::vector<uint32_t> formats(hdr.count_formats);
+  if (!formats.empty()) {
+    memcpy(formats.data(), blob.data() + hdr.formats_offset,
+           formats.size() * sizeof(uint32_t));
+  }
+  constexpr uint32_t kBitsPerMask = 64;
+  for (uint32_t i = 0; i < hdr.count_modifiers; i++) {
+    drm_format_modifier mod{};
+    memcpy(&mod,
+           blob.data() + hdr.modifiers_offset +
+               (size_t(i) * sizeof(drm_format_modifier)),
+           sizeof(mod));
+    for (uint32_t bit = 0; bit < kBitsPerMask; bit++) {
+      const size_t index = size_t(mod.offset) + bit;
+      if ((mod.formats & (uint64_t{1} << bit)) != 0 &&
+          index < formats.size()) {
+        out.emplace_back(formats[index], mod.modifier);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 auto DrmPlane::CreateInstance(DrmDevice &dev, uint32_t plane_id)
@@ -154,6 +208,18 @@ auto DrmPlane::CreateInstance(DrmDevice &dev, uint32_t plane_id)
 int DrmPlane::Init() {
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
   formats_ = {plane_->formats, plane_->formats + plane_->count_formats};
+
+  DrmProperty in_formats;
+  if (GetPlaneProperty("IN_FORMATS", in_formats, Presence::kOptional)) {
+    std::vector<uint8_t> blob;
+    if (in_formats.GetBlobData(blob)) {
+      ParseInFormats(blob, format_modifiers_);
+    }
+    if (format_modifiers_.empty()) {
+      ALOGW("Plane %d: unreadable IN_FORMATS, checking formats only",
+            GetId());
+    }
+  }
 
   DrmProperty p;
 
@@ -375,12 +441,38 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
     return false;
   }
 
+  /*
+   * A buffer with an explicit layout (modifier) can only be scanned out by a
+   * plane that lists that format/modifier pair: not every plane of a CRTC
+   * reads every layout (e.g. a plane that reads pitch-linear buffers only).
+   * Without the check the commit fails at atomic test or, worse, the plane
+   * shows the buffer with the wrong layout.
+   */
+  auto modifier = layer->bi->modifiers[0];
+  if (modifier != DRM_FORMAT_MOD_INVALID &&
+      !IsFormatModifierSupported(format, modifier)) {
+    ALOGV("Plane %d does not support %c%c%c%c with modifier 0x%" PRIx64,
+          GetId(), format, format >> 8, format >> 16, format >> 24, modifier);
+    return false;
+  }
+
   return true;
 }
 
 bool DrmPlane::IsFormatSupported(uint32_t format) const {
   return std::find(std::begin(formats_), std::end(formats_), format) !=
          std::end(formats_);
+}
+
+bool DrmPlane::IsFormatModifierSupported(uint32_t format,
+                                         uint64_t modifier) const {
+  /* No IN_FORMATS (or an unreadable one): the format list is all we know. */
+  if (format_modifiers_.empty()) {
+    return true;
+  }
+  return std::find(std::begin(format_modifiers_), std::end(format_modifiers_),
+                   std::make_pair(format, modifier)) !=
+         std::end(format_modifiers_);
 }
 
 bool DrmPlane::HasNonRgbFormat() const {
